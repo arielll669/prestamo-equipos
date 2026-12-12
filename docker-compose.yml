@@ -1,0 +1,114 @@
+name: prestamo-equipos
+
+services:
+  # Grafana + Loki (logs) + Prometheus (métricas) + Tempo (trazas) + colector OTLP
+  lgtm:
+    image: grafana/otel-lgtm:0.41.2
+    ports:
+      - "3000:3000"
+    environment:
+      TZ: America/Guayaquil
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /otel-lgtm/prestamos.json
+    volumes:
+      - ./grafana/prestamos.json:/otel-lgtm/prestamos.json:ro
+      - ./grafana/proveedor.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/prestamos.yaml:ro
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: prestamos
+      POSTGRES_USER: prestamos
+      # Clave solo para desarrollo local; se puede cambiar en un archivo .env
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-prestamos_local}
+      TZ: America/Guayaquil
+      PGTZ: America/Guayaquil
+    volumes:
+      # Aquí viven los datos: sobreviven aunque se borre el contenedor
+      - datos:/var/lib/postgresql/data
+      # Scripts que crean las tablas la primera vez
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "prestamos", "-d", "prestamos"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    build:
+      context: ./backend
+      target: produccion
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://prestamos:${POSTGRES_PASSWORD:-prestamos_local}@db:5432/prestamos
+      # Clave para firmar los tokens (solo desarrollo local; se cambia en .env)
+      JWT_SECRETO: ${JWT_SECRETO:-clave-local-solo-para-desarrollo-cambiar}
+      TZ: America/Guayaquil
+      OTEL_SERVICE_NAME: prestamos
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+    depends_on:
+      db:
+        # Espera a que la base esté lista, no solo encendida
+        condition: service_healthy
+      lgtm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/salud')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Solo se ejecuta al pedirlo: docker compose run --rm --build pruebas
+  pruebas:
+    build:
+      context: ./backend
+      target: pruebas
+    profiles: ["pruebas"]
+
+  # Pruebas ACID: docker compose run --rm --build acid
+  acid:
+    build:
+      context: ./backend
+      target: pruebas
+    command: ["pytest", "-v", "tests_integracion/test_acid.py"]
+    profiles: ["acid"]
+    environment:
+      DATABASE_URL: postgresql://prestamos:prestamos_local@db-pruebas:5432/prestamos
+    depends_on:
+      db-pruebas:
+        condition: service_healthy
+
+  # Pruebas de la API: docker compose run --rm --build pruebas-api
+  pruebas-api:
+    build:
+      context: ./backend
+      target: pruebas
+    command: ["pytest", "-v", "tests_integracion/test_api.py"]
+    profiles: ["acid"]
+    environment:
+      DATABASE_URL: postgresql://prestamos:prestamos_local@db-pruebas:5432/prestamos
+      JWT_SECRETO: clave-solo-para-las-pruebas-automaticas-123
+    depends_on:
+      db-pruebas:
+        condition: service_healthy
+
+  # Base desechable en memoria, para no tocar los datos del sistema
+  db-pruebas:
+    image: postgres:17-alpine
+    profiles: ["acid"]
+    environment:
+      POSTGRES_DB: prestamos
+      POSTGRES_USER: prestamos
+      POSTGRES_PASSWORD: prestamos_local
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "prestamos", "-d", "prestamos"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  datos:

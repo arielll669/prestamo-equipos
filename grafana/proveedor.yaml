@@ -1,0 +1,8 @@
+# Le dice a Grafana que cargue el panel al arrancar
+apiVersion: 1
+providers:
+  - name: prestamos
+    type: file
+    allowUiUpdates: true
+    options:
+      path: /otel-lgtm/prestamos.json
